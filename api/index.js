@@ -1,10 +1,10 @@
-const DEFAULT_MODEL = "gpt-4.1-mini";
+const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const MAX_HISTORY_MESSAGES = 8;
 const MAX_HISTORY_MESSAGE_CHARS = 1200;
 const MAX_ALICE_TEXT = 1024;
 const TOTAL_RESPONSE_BUDGET_MS = 3600;
 const SERPER_TIMEOUT_MS = 600;
-const OPENAI_TIMEOUT_MS = 2500;
+const GEMINI_TIMEOUT_MS = 2500;
 
 const SYSTEM_PROMPT = [
   "Ты — полезный голосовой помощник в навыке Яндекс Алисы.",
@@ -110,70 +110,67 @@ async function searchWeb(query, timeoutMs) {
   }
 }
 
-async function askOpenAI(text, history, searchContext, timeoutMs) {
-  const key = process.env.OPENAI_API_KEY;
-  if (!key) throw new Error("MISSING_OPENAI_KEY");
+async function askGemini(text, history, searchContext, timeoutMs) {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) throw new Error("MISSING_GEMINI_KEY");
   if (timeoutMs < 250) throw new Error("TIME_BUDGET_EXHAUSTED");
 
-  const model = String(process.env.OPENAI_MODEL || DEFAULT_MODEL).trim();
+  const model = String(process.env.GEMINI_MODEL || DEFAULT_MODEL).trim();
   if (!/^[A-Za-z0-9._-]+$/.test(model)) throw new Error("INVALID_MODEL_NAME");
 
-  const input = safeHistory(history).map(item => ({
-    role: item.role === "model" ? "assistant" : "user",
-    content: item.text
+  const contents = safeHistory(history).map(item => ({
+    role: item.role,
+    parts: [{ text: item.text }]
   }));
   const prompt = searchContext
     ? `${text}\n\nРезультаты поиска в интернете:\n${searchContext}\nИспользуй их только там, где они относятся к вопросу.`
     : text;
-  input.push({ role: "user", content: prompt });
+  contents.push({ role: "user", parts: [{ text: prompt }] });
 
   const { response, data } = await fetchJson(
-    "https://api.openai.com/v1/responses",
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
     {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${key}`
-      },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
       body: JSON.stringify({
-        model,
-        instructions: SYSTEM_PROMPT,
-        input,
-        max_output_tokens: 240,
-        temperature: 0.5
+        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        contents,
+        generationConfig: { temperature: 0.5, maxOutputTokens: 240 }
       })
     },
-    Math.min(OPENAI_TIMEOUT_MS, timeoutMs)
+    Math.min(GEMINI_TIMEOUT_MS, timeoutMs)
   );
 
   if (!response.ok) {
     const status = Number(response.status);
-    console.error("OpenAI request failed with HTTP", status);
-    if (status === 401 || status === 403) throw new Error("OPENAI_KEY_REJECTED");
-    if (status === 429) throw new Error("OPENAI_QUOTA");
-    throw new Error("OPENAI_REQUEST_FAILED");
+    console.error("Gemini request failed with HTTP", status);
+    if (status === 401 || status === 403) throw new Error("GEMINI_KEY_REJECTED");
+    if (status === 429) throw new Error("GEMINI_QUOTA");
+    throw new Error("GEMINI_REQUEST_FAILED");
   }
 
-  const answer = (Array.isArray(data?.output) ? data.output : [])
-    .flatMap(item => Array.isArray(item.content) ? item.content : [])
-    .filter(item => item.type === "output_text" && typeof item.text === "string")
-    .map(item => item.text)
+  const candidate = data?.candidates?.[0];
+  const answer = (candidate?.content?.parts || [])
+    .map(part => typeof part.text === "string" ? part.text : "")
     .join("")
     .trim();
-  if (!answer) throw new Error("OPENAI_EMPTY_RESPONSE");
+  if (!answer) {
+    if (data?.promptFeedback?.blockReason) throw new Error("GEMINI_BLOCKED");
+    throw new Error("GEMINI_EMPTY_RESPONSE");
+  }
   return answer;
 }
 
 function errorForUser(error) {
   switch (error?.message) {
-    case "MISSING_OPENAI_KEY":
-      return "Сервер пока не настроен. Проверьте переменную OPENAI_API_KEY в настройках Vercel.";
-    case "OPENAI_KEY_REJECTED":
-      return "Не удалось подключиться к OpenAI. Проверьте API-ключ в настройках Vercel.";
-    case "OPENAI_QUOTA":
-      return "Сейчас превышен лимит запросов OpenAI. Проверьте биллинг API.";
-    case "OPENAI_EMPTY_RESPONSE":
-      return "Модель не вернула текст. Попробуйте спросить иначе.";
+    case "MISSING_GEMINI_KEY":
+      return "Сервер пока не настроен. Проверьте переменную GEMINI_API_KEY в настройках Vercel.";
+    case "GEMINI_KEY_REJECTED":
+      return "Не удалось подключиться к Gemini. Проверьте API-ключ в настройках Vercel.";
+    case "GEMINI_QUOTA":
+      return "Сейчас превышен лимит запросов к Gemini. Попробуйте немного позже.";
+    case "GEMINI_BLOCKED":
+      return "Я не смогла обработать этот запрос. Попробуйте спросить иначе.";
     case "TIME_BUDGET_EXHAUSTED":
     case "AbortError":
       return "Не успела подготовить ответ. Попробуйте задать вопрос ещё раз, чуть короче.";
@@ -193,7 +190,7 @@ export default async function handler(req, res) {
   if (req.method === "GET") {
     return sendJson(res, 200, {
       ok: true,
-      service: "alice-openai-serper",
+      service: "alice-gemini-serper",
       message: "Webhook is ready. Yandex Dialogs should send POST requests to /api."
     });
   }
@@ -223,11 +220,11 @@ export default async function handler(req, res) {
       searchContext = await searchWeb(text, Math.min(SERPER_TIMEOUT_MS, Math.max(0, remainingMs() - 2600)));
     }
 
-    const answer = await askOpenAI(
+    const answer = await askGemini(
       text,
       oldHistory,
       searchContext,
-      Math.max(0, Math.min(OPENAI_TIMEOUT_MS, remainingMs() - 600))
+      Math.max(0, Math.min(GEMINI_TIMEOUT_MS, remainingMs() - 600))
     );
 
     const history = [
